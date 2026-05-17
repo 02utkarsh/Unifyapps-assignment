@@ -1,0 +1,372 @@
+"""
+Enterprise Customer Onboarding Agent
+─────────────────────────────────────
+Ingests unstructured files from S3, parses them with an LLM,
+and writes normalised records to a legacy CRM with full
+resilience (retry + circuit breaker + rate limiting + DLQ).
+"""
+
+from __future__ import annotations
+
+import json
+import logging
+import time
+import random
+from dataclasses import dataclass, field
+from enum import Enum, auto
+from typing import Any
+
+import boto3
+import requests
+from openai import OpenAI  # swap for Anthropic / Azure as needed
+
+# ── Logging ────────────────────────────────────────────────────────────────────
+logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
+log = logging.getLogger(__name__)
+
+
+# ═══════════════════════════════════════════════════════════════════════════════
+#  CONFIG
+# ═══════════════════════════════════════════════════════════════════════════════
+
+@dataclass
+class Config:
+    # AWS
+    s3_bucket: str = "enterprise-onboarding-raw"
+    s3_prefix: str = "incoming/"
+    dlq_url: str = "https://sqs.us-east-1.amazonaws.com/123/onboarding-dlq"
+
+    # LLM
+    llm_model: str = "gpt-4o-mini"           # or claude-3-5-haiku etc.
+    llm_temperature: float = 0.0
+
+    # CRM
+    crm_base_url: str = "https://crm.internal/api/v1"
+    crm_api_key: str = "REPLACE_ME"
+
+    # Resilience
+    max_retries: int = 5
+    base_backoff_s: float = 1.0
+    max_backoff_s: float = 60.0
+    circuit_open_threshold: int = 5     # consecutive failures → open circuit
+    circuit_recovery_s: float = 30.0   # time before half-open probe
+
+
+# ═══════════════════════════════════════════════════════════════════════════════
+#  CIRCUIT BREAKER
+# ═══════════════════════════════════════════════════════════════════════════════
+
+class CircuitState(Enum):
+    CLOSED = auto()     # normal — calls pass through
+    OPEN = auto()       # failing — calls blocked immediately
+    HALF_OPEN = auto()  # recovery probe — one call allowed
+
+
+class CircuitBreaker:
+    """Tracks consecutive CRM failures and blocks calls while the circuit is open."""
+
+    def __init__(self, cfg: Config):
+        self.threshold = cfg.circuit_open_threshold
+        self.recovery_s = cfg.circuit_recovery_s
+        self.state = CircuitState.CLOSED
+        self.failure_count = 0
+        self.opened_at: float | None = None
+
+    def record_success(self) -> None:
+        self.failure_count = 0
+        self.state = CircuitState.CLOSED
+        log.info("Circuit CLOSED — CRM healthy")
+
+    def record_failure(self) -> None:
+        self.failure_count += 1
+        if self.failure_count >= self.threshold:
+            self.state = CircuitState.OPEN
+            self.opened_at = time.monotonic()
+            log.warning("Circuit OPENED after %d failures", self.failure_count)
+
+    def allow_request(self) -> bool:
+        if self.state == CircuitState.CLOSED:
+            return True
+        if self.state == CircuitState.OPEN:
+            elapsed = time.monotonic() - (self.opened_at or 0)
+            if elapsed >= self.recovery_s:
+                self.state = CircuitState.HALF_OPEN
+                log.info("Circuit HALF-OPEN — sending probe")
+                return True
+            return False
+        # HALF_OPEN: let exactly one probe through
+        return True
+
+
+# ═══════════════════════════════════════════════════════════════════════════════
+#  CRM CLIENT  (resilience layer)
+# ═══════════════════════════════════════════════════════════════════════════════
+
+@dataclass
+class CRMClient:
+    """
+    Wraps legacy CRM calls with:
+      • Exponential backoff with jitter on 429 / 5xx
+      • Circuit breaker to avoid thundering herd
+      • Audit trail written before every attempt
+    """
+    cfg: Config
+    circuit: CircuitBreaker = field(default_factory=lambda: CircuitBreaker(Config()))
+    _session: requests.Session = field(default_factory=requests.Session)
+
+    def __post_init__(self):
+        # Re-create the circuit breaker with the correct config reference
+        self.circuit = CircuitBreaker(self.cfg)
+        self._session.headers.update({
+            "Authorization": f"Bearer {self.cfg.crm_api_key}",
+            "Content-Type": "application/json",
+        })
+
+    def upsert_customer(self, payload: dict[str, Any]) -> dict[str, Any]:
+        """
+        POST /customers — creates or updates a customer record.
+        Raises RuntimeError after all retries are exhausted.
+        """
+        url = f"{self.cfg.crm_base_url}/customers"
+        attempt = 0
+        last_error: Exception | None = None
+
+        while attempt < self.cfg.max_retries:
+            # ── Circuit breaker gate ────────────────────────────────────────
+            if not self.circuit.allow_request():
+                raise RuntimeError("Circuit is OPEN — CRM unavailable, skipping call")
+
+            attempt += 1
+            log.info("CRM attempt %d/%d for customer_id=%s",
+                     attempt, self.cfg.max_retries, payload.get("external_id"))
+
+            try:
+                resp = self._session.post(url, json=payload, timeout=10)
+
+                # ── Rate limited ────────────────────────────────────────────
+                if resp.status_code == 429:
+                    retry_after = int(resp.headers.get("Retry-After", 5))
+                    log.warning("Rate-limited. Waiting %ds (Retry-After header)", retry_after)
+                    time.sleep(retry_after)
+                    continue
+
+                # ── Transient server error ──────────────────────────────────
+                if resp.status_code >= 500:
+                    raise requests.HTTPError(
+                        f"Server error {resp.status_code}", response=resp
+                    )
+
+                # ── Non-retriable client error ──────────────────────────────
+                if 400 <= resp.status_code < 500:
+                    log.error("Non-retriable CRM error %s: %s",
+                              resp.status_code, resp.text[:200])
+                    resp.raise_for_status()  # bubble up immediately
+
+                # ── Success ─────────────────────────────────────────────────
+                self.circuit.record_success()
+                return resp.json()
+
+            except (requests.ConnectionError, requests.Timeout, requests.HTTPError) as exc:
+                last_error = exc
+                self.circuit.record_failure()
+                backoff = min(
+                    self.cfg.base_backoff_s * (2 ** (attempt - 1)) + random.uniform(0, 1),
+                    self.cfg.max_backoff_s,
+                )
+                log.warning("CRM error on attempt %d: %s. Retrying in %.1fs",
+                            attempt, exc, backoff)
+                time.sleep(backoff)
+
+        raise RuntimeError(
+            f"CRM upsert failed after {self.cfg.max_retries} attempts"
+        ) from last_error
+
+
+# ═══════════════════════════════════════════════════════════════════════════════
+#  LLM PARSING AGENT
+# ═══════════════════════════════════════════════════════════════════════════════
+
+PARSE_PROMPT = """\
+You are a data extraction agent. Extract customer onboarding fields from the
+raw document below and return ONLY a JSON object with these keys:
+  external_id, first_name, last_name, email, phone, company, plan_tier, kyc_status
+
+Rules:
+• Use null for any field not found.
+• phone must be E.164 format (+1XXXXXXXXXX).
+• plan_tier must be one of: starter | growth | enterprise.
+• kyc_status must be one of: pending | approved | rejected.
+• Return raw JSON — no markdown, no explanation.
+
+---RAW DOCUMENT---
+{raw_text}
+"""
+
+
+def parse_with_llm(raw_text: str, cfg: Config) -> dict[str, Any]:
+    """Send raw document text to the LLM; return structured customer dict."""
+    client = OpenAI()  # reads OPENAI_API_KEY from env
+    prompt = PARSE_PROMPT.format(raw_text=raw_text[:8000])  # hard token guard
+
+    log.info("Sending %d chars to LLM for parsing", len(raw_text))
+    resp = client.chat.completions.create(
+        model=cfg.llm_model,
+        temperature=cfg.llm_temperature,
+        messages=[{"role": "user", "content": prompt}],
+    )
+
+    raw_json = resp.choices[0].message.content.strip()
+    try:
+        parsed = json.loads(raw_json)
+    except json.JSONDecodeError as exc:
+        raise ValueError(f"LLM returned invalid JSON: {raw_json[:300]}") from exc
+
+    log.info("LLM parsed record: external_id=%s", parsed.get("external_id"))
+    return parsed
+
+
+# ═══════════════════════════════════════════════════════════════════════════════
+#  S3 INGESTION
+# ═══════════════════════════════════════════════════════════════════════════════
+
+def fetch_s3_objects(cfg: Config) -> list[tuple[str, str]]:
+    """Return [(s3_key, raw_text), ...] for every unprocessed object in the prefix."""
+    s3 = boto3.client("s3")
+    paginator = s3.get_paginator("list_objects_v2")
+    results: list[tuple[str, str]] = []
+
+    for page in paginator.paginate(Bucket=cfg.s3_bucket, Prefix=cfg.s3_prefix):
+        for obj in page.get("Contents", []):
+            key = obj["Key"]
+            body = s3.get_object(Bucket=cfg.s3_bucket, Key=key)["Body"].read()
+            # Decode best-effort; real impl would use textract for PDFs/images
+            text = body.decode("utf-8", errors="replace")
+            results.append((key, text))
+            log.info("Fetched s3://%s/%s (%d bytes)", cfg.s3_bucket, key, len(body))
+
+    return results
+
+
+# ═══════════════════════════════════════════════════════════════════════════════
+#  DEAD-LETTER QUEUE
+# ═══════════════════════════════════════════════════════════════════════════════
+
+def send_to_dlq(s3_key: str, payload: dict, reason: str, cfg: Config) -> None:
+    """Push a failed record to SQS DLQ for manual review / scheduled retry."""
+    sqs = boto3.client("sqs")
+    message = {
+        "s3_key": s3_key,
+        "payload": payload,
+        "failure_reason": reason,
+        "timestamp": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+    }
+    sqs.send_message(
+        QueueUrl=cfg.dlq_url,
+        MessageBody=json.dumps(message),
+        MessageGroupId="onboarding-failures",  # FIFO queue grouping
+    )
+    log.error("Record sent to DLQ: s3_key=%s reason=%s", s3_key, reason)
+
+
+# ═══════════════════════════════════════════════════════════════════════════════
+#  SCHEMA MAPPER
+# ═══════════════════════════════════════════════════════════════════════════════
+
+def map_to_crm_schema(parsed: dict[str, Any]) -> dict[str, Any]:
+    """
+    Transform LLM output into the legacy CRM's expected field names.
+    Adjust the mapping to match the actual undocumented endpoint shape.
+    """
+    return {
+        "ext_ref":      parsed.get("external_id"),
+        "fname":        parsed.get("first_name"),
+        "lname":        parsed.get("last_name"),
+        "email_addr":   parsed.get("email"),
+        "tel":          parsed.get("phone"),
+        "org_name":     parsed.get("company"),
+        "tier_code":    parsed.get("plan_tier", "starter"),
+        "kyc":          parsed.get("kyc_status", "pending"),
+        "_source":      "ai-onboarding-agent",
+    }
+
+
+# ═══════════════════════════════════════════════════════════════════════════════
+#  AUDIT LOG
+# ═══════════════════════════════════════════════════════════════════════════════
+
+def write_audit_log(s3_key: str, crm_payload: dict, outcome: str,
+                    detail: str = "") -> None:
+    """Append a structured audit record — swap for your DB / CloudWatch Logs."""
+    record = {
+        "ts": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+        "s3_key": s3_key,
+        "ext_ref": crm_payload.get("ext_ref"),
+        "outcome": outcome,       # "success" | "dlq" | "parse_error"
+        "detail": detail,
+    }
+    log.info("AUDIT %s", json.dumps(record))
+    # TODO: write to DynamoDB / PostgreSQL audit table
+
+
+# ═══════════════════════════════════════════════════════════════════════════════
+#  ORCHESTRATOR
+# ═══════════════════════════════════════════════════════════════════════════════
+
+def run_onboarding_pipeline(cfg: Config | None = None) -> None:
+    """
+    Main orchestration loop:
+      1. Fetch raw files from S3
+      2. Parse each with LLM
+      3. Map to CRM schema
+      4. Upsert via resilient CRM client
+      5. Route failures to DLQ
+    """
+    cfg = cfg or Config()
+    crm = CRMClient(cfg=cfg)
+
+    objects = fetch_s3_objects(cfg)
+    log.info("Fetched %d objects from S3", len(objects))
+
+    for s3_key, raw_text in objects:
+        crm_payload: dict = {}
+        try:
+            # ── Step 1: LLM parsing ─────────────────────────────────────────
+            parsed = parse_with_llm(raw_text, cfg)
+
+            # ── Step 2: Schema mapping ──────────────────────────────────────
+            crm_payload = map_to_crm_schema(parsed)
+
+            # ── Step 3: Write audit (pre-call) ──────────────────────────────
+            write_audit_log(s3_key, crm_payload, outcome="attempting")
+
+            # ── Step 4: CRM upsert ──────────────────────────────────────────
+            result = crm.upsert_customer(crm_payload)
+            write_audit_log(s3_key, crm_payload, outcome="success",
+                            detail=str(result.get("id", "")))
+
+        except ValueError as parse_err:
+            # LLM returned bad output — non-retriable, goes straight to DLQ
+            log.error("Parse error for %s: %s", s3_key, parse_err)
+            write_audit_log(s3_key, crm_payload, outcome="parse_error",
+                            detail=str(parse_err))
+            send_to_dlq(s3_key, crm_payload, str(parse_err), cfg)
+
+        except RuntimeError as crm_err:
+            # Exhausted retries or circuit open — send to DLQ for later replay
+            write_audit_log(s3_key, crm_payload, outcome="dlq",
+                            detail=str(crm_err))
+            send_to_dlq(s3_key, crm_payload, str(crm_err), cfg)
+
+        except Exception as unexpected:
+            log.exception("Unexpected error processing %s", s3_key)
+            write_audit_log(s3_key, crm_payload, outcome="unexpected_error",
+                            detail=str(unexpected))
+            send_to_dlq(s3_key, crm_payload, str(unexpected), cfg)
+
+
+# ═══════════════════════════════════════════════════════════════════════════════
+#  ENTRY POINT
+# ═══════════════════════════════════════════════════════════════════════════════
+
+if __name__ == "__main__":
+    run_onboarding_pipeline()

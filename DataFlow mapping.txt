@@ -1,0 +1,8 @@
+Data flow — stage by stage
+
+Ingestion — An S3 ObjectCreated event (or a cron poll) fires the file validator, which sanity-checks format and size before anything expensive happens.
+Orchestration — The orchestrator agent receives a validated file path, breaks it into chunks if needed, and dispatches tasks to downstream agents. It owns retry state and progress tracking for every record.
+LLM parsing — A dedicated parsing agent sends each chunk to the LLM with a structured prompt. The raw, messy S3 data (PDFs, emails, scanned forms) comes back as clean JSON. A context store (Redis/vector DB) holds session state so multi-turn corrections are possible.
+Schema mapping — Parsed JSON is transformed into the legacy CRM's expected payload shape. Every mapped record is written to an audit log before any outbound call.
+API gateway / resilience layer — This is where the real engineering lives. All CRM calls go through a dedicated wrapper that enforces exponential backoff, a circuit breaker, and a token-bucket rate limiter.
+Outcome routing — Successful calls update the CRM and close the record. Permanent failures land in a dead-letter queue (DLQ) that triggers an alert and optionally feeds back to the orchestrator for human-in-the-loop review.
